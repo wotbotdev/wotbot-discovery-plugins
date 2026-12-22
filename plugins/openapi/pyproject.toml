@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wotbot-discovery-openapi"
+version = "0.4.0"
+description = "WoTBot discovery provider for openapi"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md", "licenses/*.txt"]
+dependencies = ["wotbot>=0.4,<0.5", "PyYAML>=6,<7"]
+
+[project.entry-points."wotbot.discovery.v1"]
+"openapi" = "wotbot_discovery_openapi:OpenApiProvider"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wotbot_discovery_openapi"]

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wotbot-discovery-udata"
+version = "0.4.0"
+description = "WoTBot discovery provider for udata"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md", "licenses/*.txt"]
+dependencies = ["wotbot>=0.4,<0.5"]
+
+[project.entry-points."wotbot.discovery.v1"]
+"udata" = "wotbot_discovery_udata:UdataProvider"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wotbot_discovery_udata"]
