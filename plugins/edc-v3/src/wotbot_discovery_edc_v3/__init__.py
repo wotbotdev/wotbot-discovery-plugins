@@ -33,7 +33,8 @@ distribution. ``authKey`` is ambiguous in particular -- a header name in a
 plain EDC, the token itself in Tractus-X -- so it is read as a token only when
 no separate value field is present and it is not a bare header name.
 
-Only datasets carrying an ``odrl:hasPolicy`` offer are shown, because a dataset
+Search reads the first 1000 assets of a catalog, in pages of 50, and ranks them
+here. Only datasets carrying an ``odrl:hasPolicy`` offer are shown, because a dataset
 without one cannot be negotiated for. A tx-bootstrap ``txb:apiDescription`` is
 compiled into at most 30 ordinary WoT actions using the same bounded OpenAPI
 compiler as a direct OpenAPI source. Their forms target the local provider
@@ -55,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -95,6 +97,8 @@ from wotbot_discovery_openapi import (
     parse_openapi,
 )
 
+logger = logging.getLogger(__name__)
+
 JSONLD_CONTEXT = {"@vocab": "https://w3id.org/edc/v0.0.1/ns/"}
 EDC_PREFIX = "edc:"
 FORBIDDEN_SECRET_HEADERS = {"host", "content-length", "connection", "transfer-encoding"}
@@ -106,7 +110,9 @@ TXB_API_DESCRIPTION_URI = (
     "https://github.com/connected-intelligent-systems/tx-bootstrap/ns/apiDescription"
 )
 EDC_PROPERTIES_URI = "https://w3id.org/edc/v0.0.1/ns/properties"
-_OPENAPI_COMPILER_VERSION = 3
+_OPENAPI_COMPILER_VERSION = 4
+_CATALOG_PAGE_SIZE = 50
+_MAX_CATALOG_PAGES = 20
 _MAX_OPENAPI_BYTES = 4 * 1024 * 1024
 _MAX_OPENAPI_OPERATIONS = 2_000
 _MAX_SUMMARY_OPERATIONS = 30
@@ -178,6 +184,7 @@ class EdcV3Provider(DiscoveryProvider):
         source: SourceDefinition,
         *,
         limit: int,
+        offset: int = 0,
         external_id: str | None = None,
     ) -> dict[str, Any]:
         filters: list[dict[str, str]] = []
@@ -187,7 +194,7 @@ class EdcV3Provider(DiscoveryProvider):
             "@context": JSONLD_CONTEXT,
             "@type": "CatalogRequest",
             **self._party(source),
-            "querySpec": {"offset": 0, "limit": limit, "filterExpression": filters},
+            "querySpec": {"offset": offset, "limit": limit, "filterExpression": filters},
         }
 
     async def _catalog(
@@ -195,6 +202,7 @@ class EdcV3Provider(DiscoveryProvider):
         source: SourceDefinition,
         *,
         limit: int,
+        offset: int = 0,
         external_id: str | None = None,
         public_http: BoundedHttpClient | None = None,
     ) -> list[dict[str, Any]]:
@@ -203,9 +211,39 @@ class EdcV3Provider(DiscoveryProvider):
             f"{source.get('management_url')}/v3/catalog/request",
             source=source,
             public_http=public_http,
-            body=self._catalog_request(source, limit=limit, external_id=external_id),
+            body=self._catalog_request(source, limit=limit, offset=offset, external_id=external_id),
         )
         return catalog_datasets(catalog)
+
+    async def _all_datasets(
+        self,
+        source: SourceDefinition,
+        *,
+        public_http: BoundedHttpClient | None,
+    ) -> list[dict[str, Any]]:
+        """Read the catalog page by page, as matching happens here and not at the partner."""
+
+        datasets: dict[str, dict[str, Any]] = {}
+        for page in range(_MAX_CATALOG_PAGES):
+            found = await self._catalog(
+                source,
+                limit=_CATALOG_PAGE_SIZE,
+                offset=page * _CATALOG_PAGE_SIZE,
+                public_http=public_http,
+            )
+            known = len(datasets)
+            for dataset in found:
+                external_id = str(dataset.get("@id") or dataset.get("id") or "").strip()
+                if external_id:
+                    datasets.setdefault(external_id, dataset)
+            # Nothing new also ends it: a connector may ignore the offset.
+            if len(found) < _CATALOG_PAGE_SIZE or len(datasets) == known:
+                break
+        else:
+            logger.warning(
+                "EDC source %s: searched only the first %d assets", source.id, len(datasets)
+            )
+        return list(datasets.values())
 
     async def _selected_dataset(
         self,
@@ -247,11 +285,7 @@ class EdcV3Provider(DiscoveryProvider):
         public_http: BoundedHttpClient | None = None,
     ) -> list[CandidateDraft]:
         candidates: list[tuple[CandidateDraft, str]] = []
-        for dataset in await self._catalog(
-            source,
-            limit=max(50, limit),
-            public_http=public_http,
-        ):
+        for dataset in await self._all_datasets(source, public_http=public_http):
             external_id = str(dataset.get("@id") or dataset.get("id") or "").strip()
             title, summary = _dataset_metadata(dataset, fallback=external_id)
             if not external_id:

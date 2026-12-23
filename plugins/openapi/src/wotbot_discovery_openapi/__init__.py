@@ -96,7 +96,7 @@ _MAX_GROUP_OPERATIONS = 30
 _MAX_TD_BYTES = 512 * 1024
 _MAX_SCHEMA_DEPTH = 20
 _MAX_SCHEMA_NODES = 2_000
-_COMPILER_VERSION = 3
+_COMPILER_VERSION = 4
 _JSON_MEDIA_TYPES = {"application/json", "text/json"}
 _NAME = re.compile(r"[^A-Za-z0-9_]+")
 _URI_VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
@@ -583,6 +583,8 @@ def select_security(
         return mapped
 
     def simple_requirement_name(requirement: Any) -> str | None:
+        if requirement == {}:
+            return None  # Anonymous access; _operation_security handles it.
         if not isinstance(requirement, dict) or len(requirement) != 1:
             warnings.append("Compound OpenAPI security requirements are unsupported")
             return None
@@ -782,17 +784,13 @@ def _operation(
         *(common_parameters if isinstance(common_parameters, list) else []),
         *(raw.get("parameters") if isinstance(raw.get("parameters"), list) else []),
     ]
-    seen_parameters: set[tuple[str, str]] = set()
+    # An operation's own parameter replaces the path's one of the same name and location.
+    effective: dict[tuple[str, str], dict[str, Any]] = {}
     for raw_parameter in raw_parameters:
         parameter = _resolve(document, raw_parameter, ())
-        if not isinstance(parameter, dict):
-            continue
-        location = str(parameter.get("in") or "")
-        name = str(parameter.get("name") or "")
-        identity = (location, name)
-        if not name or identity in seen_parameters:
-            continue
-        seen_parameters.add(identity)
+        if isinstance(parameter, dict) and parameter.get("name"):
+            effective[(str(parameter.get("in") or ""), str(parameter["name"]))] = parameter
+    for (location, name), parameter in effective.items():
         required = bool(parameter.get("required")) or location == "path"
         if location in {"header", "cookie", "formData"}:
             if required:
@@ -882,7 +880,7 @@ def _operation_security(
             for requirement in requirements
         ):
             return selected.td_name if selected.supported else None
-        return None
+        return "nosec_sc" if {} in requirements else None
     requirements = operation.get("security")
     if requirements == []:
         return "nosec_sc"
@@ -895,7 +893,8 @@ def _operation_security(
             and str(next(iter(requirement))) == selected.source_name
         ):
             return selected.td_name
-    return None
+    # An empty requirement allows anonymous access.
+    return "nosec_sc" if {} in requirements else None
 
 
 def _response_schema(

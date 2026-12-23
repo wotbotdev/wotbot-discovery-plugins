@@ -12,17 +12,22 @@ Configuration
     ``portal_url``
         The human-facing page to link back to. Optional.
 
-Unlike uData there is no server-side query: DCAT is a static file, so the whole
-graph is fetched, bounded at 1 MiB, and ranked in this process. That bound is
-the real constraint on which catalogs this provider suits — a large national
-catalog will be refused rather than truncated, and belongs behind an API that
-can be queried.
+A catalog that is one static file is fetched whole, bounded at 8 MiB, and ranked
+in this process. One past that bound is refused rather than truncated.
+
+Large portals serve their catalog in pages instead, linked by ``hydra:next``, and
+often hold far more datasets than can be fetched for one search (opendata.swiss
+over 16,000). The query then goes to the portal as ``q`` on the address of its
+pages, which CKAN and uData understand. Whether a portal does shows in its answer:
+one that ignores ``q`` returns its first page again. From such a portal, up to
+``_MAX_PAGES`` pages are read and ranked here, and a warning is logged if there
+are more.
 
 Distributions whose URL is not plain HTTP(S), or which carry embedded
 credentials, are dropped. Resource ids are derived from the distribution URL,
-so acquisition re-fetches the graph and re-resolves the dataset URI and
-resource id; a dataset that left the catalog fails rather than resolving to a
-stale distribution.
+so acquisition looks the dataset URI up in the current catalog, in a paged one by
+asking the portal for it, and re-resolves the resource id; a dataset that left the
+catalog fails rather than resolving to a stale distribution.
 
 Detection is the last probe tried: it guesses catalog URLs from homepage links
 and then ``/catalog.rdf``, and accepts any document rdflib can parse, so it is
@@ -31,12 +36,15 @@ deliberately ordered behind every more specific provider. There is no refresh.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
+from collections.abc import AsyncIterator
 from pathlib import PurePosixPath
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
-from rdflib import Graph, URIRef
+from rdflib import Graph, Namespace, URIRef
 from rdflib.namespace import DCAT, DCTERMS, RDF
 from wotbot.discovery.detection import DetectionContext, origin
 from wotbot.discovery.errors import (
@@ -59,6 +67,7 @@ from wotbot.discovery.providers.base import (
     OnboardingRuntime,
     credential_headers,
     dataset_document,
+    is_http_endpoint,
     source_client,
     stable_resource_id,
     text,
@@ -72,6 +81,62 @@ from wotbot.discovery.search import prepare_search_intent, rank_candidates
 # inside what rdflib parses comfortably; a catalog past it belongs behind a
 # queryable API rather than a static document.
 _MAX_CATALOG_BYTES = 8 * 1024 * 1024
+_MAX_PAGES = 10
+_MAX_QUERIES = 4
+_HYDRA = Namespace("http://www.w3.org/ns/hydra/core#")
+_WORDS = re.compile(r"[^\W_]+")
+
+logger = logging.getLogger(__name__)
+
+
+def next_page(source: SourceDefinition, graph: Graph) -> str | None:
+    """The address of the next page, if the document is one page of a catalog."""
+    # Older portals still use the draft name, nextPage.
+    links = (*graph.objects(None, _HYDRA.next), *graph.objects(None, _HYDRA.nextPage))
+    url = next((str(link) for link in links), "")
+    if not is_http_endpoint(url):
+        return None
+    if credential_headers(source):
+        # The credential is only for the registered origin. A portal behind a proxy
+        # may also name itself differently here.
+        link = urlparse(url)
+        url = origin(str(source.get("url"))) + link.path + (f"?{link.query}" if link.query else "")
+    return url
+
+
+def same_page(source: SourceDefinition, one: Graph, other: Graph) -> bool:
+    """Whether a portal answered a query with its first page, and so ignores queries.
+
+    The newest datasets can also be what it found. Then its next page has the query.
+    """
+    return next_page(source, one) == next_page(source, other) and (
+        set(one.subjects(RDF.type, DCAT.Dataset)) == set(other.subjects(RDF.type, DCAT.Dataset))
+    )
+
+
+def query_url(page_url: str, query: str) -> str:
+    """The first page of what a portal finds, from the address of any of its pages."""
+    parsed = urlparse(page_url)
+    kept = [(name, value) for name, value in parse_qsl(parsed.query) if name not in {"q", "page"}]
+    return parsed._replace(query=urlencode([*kept, ("q", query)])).geturl()
+
+
+def lookup_queries(uri: str, title: str) -> list[str]:
+    """What finds one dataset again. Portals differ in which of these they index."""
+    name = uri.rstrip("/#").rsplit("/", 1)[-1]
+    quoted = [f'"{value}"' for value in (name, uri, title.replace('"', " ").strip()) if value]
+    # CKAN's own ID, which finds it even if the Thing was renamed.
+    words = " ".join(_WORDS.findall(title))  # uData knows no phrases.
+    queries = (quoted[0], f"id:{quoted[0]}", *quoted[1:], words)
+    return [query for query in dict.fromkeys(queries) if query]
+
+
+def portal_queries(intent: SearchIntent) -> list[str]:
+    """All words first, then single terms for portals that require every word."""
+    queries = (
+        " ".join(_WORDS.findall(term)) for term in (" ".join(intent.keywords), *intent.terms)
+    )
+    return [query for query in dict.fromkeys(queries) if query][:_MAX_QUERIES]
 
 
 def graph_resources(graph: Graph, dataset: Any, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -153,7 +218,7 @@ class DcatProvider(DiscoveryProvider):
                 await self.search(
                     source, prepare_search_intent("", source), 1, public_http=context.http
                 )
-            except (ProviderError, SyntaxError) as exc:
+            except ProviderError as exc:
                 context.note(f"DCAT probe failed at {catalog_url}: {exc}")
                 continue
             context.note(f"Detected a DCAT catalog at {catalog_url}")
@@ -165,11 +230,19 @@ class DcatProvider(DiscoveryProvider):
         source: SourceDefinition,
         *,
         public_http: BoundedHttpClient | None,
+        url: str = "",
     ) -> Graph:
-        client = public_http or source_client(source, max_bytes=_MAX_CATALOG_BYTES)
+        """The catalog document, or the page of it at ``url``."""
+        source_url = url or str(source.get("url"))
+        if url:
+            # Portals put these pages together on request, which can take long. Their
+            # number is limited by the callers; the network policy is the source's.
+            client = source_client(source, max_bytes=_MAX_CATALOG_BYTES, timeout_seconds=30)
+        else:
+            client = public_http or source_client(source, max_bytes=_MAX_CATALOG_BYTES)
         secrets = credential_headers(source)
         response = await client.get(
-            str(source.get("url")),
+            source_url,
             headers={"Accept": "application/rdf+xml,text/turtle", **secrets},
             max_bytes=_MAX_CATALOG_BYTES,
             credentialed=bool(secrets),
@@ -178,12 +251,39 @@ class DcatProvider(DiscoveryProvider):
             raise SourceAuthenticationError(f"DCAT source '{source.id}' rejected its credential")
         if response.status < 200 or response.status >= 300:
             raise SourceUnavailableError(f"DCAT catalog returned HTTP {response.status}")
-        body, content_type = response.body, response.content_type
+        turtle = "turtle" in response.content_type or urlparse(source_url).path.endswith(".ttl")
         graph = Graph()
-        source_url = str(source.get("url"))
-        rdf_format = "turtle" if "turtle" in content_type or source_url.endswith(".ttl") else "xml"
-        graph.parse(data=body, format=rdf_format, publicID=source_url)
+        try:
+            # In a thread, as a large document takes seconds.
+            await asyncio.to_thread(
+                graph.parse,
+                data=response.body,
+                format="turtle" if turtle else "xml",
+                publicID=source_url,
+            )
+        except Exception as exc:
+            # Many sites answer any path with a web page. rdflib's parsers share no
+            # error type: the XML one raises SAXException, the Turtle one SyntaxError.
+            raise SourceProtocolError(f"DCAT source '{source.id}' is not valid RDF") from exc
         return graph
+
+    async def _following_pages(
+        self,
+        source: SourceDefinition,
+        first: Graph,
+        *,
+        public_http: BoundedHttpClient | None,
+    ) -> AsyncIterator[Graph]:
+        """The pages after ``first``, for a portal that cannot be queried."""
+        graph = first
+        seen: set[str] = set()
+        while (url := next_page(source, graph)) and url not in seen:
+            if len(seen) == _MAX_PAGES - 1:
+                logger.warning("DCAT source %s: read only %d pages", source.id, _MAX_PAGES)
+                return
+            seen.add(url)
+            graph = await self._graph(source, public_http=public_http, url=url)
+            yield graph
 
     async def search(
         self,
@@ -193,19 +293,48 @@ class DcatProvider(DiscoveryProvider):
         *,
         public_http: BoundedHttpClient | None = None,
     ) -> list[CandidateDraft]:
-        graph = await self._graph(source, public_http=public_http)
-        candidates: list[tuple[CandidateDraft, str]] = []
+        first = await self._graph(source, public_http=public_http)
+        candidates = self._candidates(source, first)
+        page_url = next_page(source, first)
+        # Whether the portal selected the candidates, which it may do by words that
+        # are not in the metadata read here.
+        selected = False
+        if page_url and intent.terms:
+            first_page = candidates
+            candidates = {}
+            for query in portal_queries(intent):
+                graph = await self._graph(
+                    source, public_http=public_http, url=query_url(page_url, query)
+                )
+                found = self._candidates(source, graph)
+                selected = not same_page(source, first, graph)
+                if not selected:
+                    candidates = first_page
+                    async for page in self._following_pages(source, first, public_http=public_http):
+                        candidates = {**self._candidates(source, page), **candidates}
+                    break
+                candidates = {**found, **candidates}
+                if len(candidates) >= limit:
+                    break
+        return rank_candidates(intent, candidates.values(), limit=limit, require_match=not selected)
+
+    def _candidates(
+        self, source: SourceDefinition, graph: Graph
+    ) -> dict[str, tuple[CandidateDraft, str]]:
+        """The datasets of one document by URI, each with the text it is ranked by."""
+        candidates: dict[str, tuple[CandidateDraft, str]] = {}
         for dataset in graph.subjects(RDF.type, DCAT.Dataset):
-            title = text(next(iter(graph.objects(dataset, DCTERMS.title)), ""))
-            summary = text(next(iter(graph.objects(dataset, DCTERMS.description)), ""))
+            # Portals describe a dataset in several languages; any may be searched in.
+            titles = [text(value) for value in graph.objects(dataset, DCTERMS.title)]
+            summaries = [text(value) for value in graph.objects(dataset, DCTERMS.description)]
             descriptors = graph_resources(graph, dataset)
             candidate = CandidateDraft(
                 provider=self.name,
                 source_id=source.id,
                 external_id=str(dataset),
                 kind="dataset",
-                title=title or str(dataset),
-                summary=summary,
+                title=next(iter(titles), "") or str(dataset),
+                summary=next(iter(summaries), ""),
                 links=tuple(
                     {
                         "title": item["title"],
@@ -216,15 +345,49 @@ class DcatProvider(DiscoveryProvider):
                 ),
                 payload={"resources": descriptors},
             )
-            keywords = " ".join(text(value) for value in graph.objects(dataset, DCAT.keyword))
-            publisher = " ".join(text(value) for value in graph.objects(dataset, DCTERMS.publisher))
-            distributions = " ".join(
+            keywords = [text(value) for value in graph.objects(dataset, DCAT.keyword)]
+            publishers = [text(value) for value in graph.objects(dataset, DCTERMS.publisher)]
+            distributions = [
                 f"{item['title']} {item['description']} {item['format']}" for item in descriptors
+            ]
+            candidates[str(dataset)] = (
+                candidate,
+                " ".join(
+                    [str(dataset), *titles, *summaries, *keywords, *publishers, *distributions]
+                ),
             )
-            candidates.append(
-                (candidate, f"{dataset} {title} {summary} {keywords} {publisher} {distributions}")
-            )
-        return rank_candidates(intent, candidates, limit=limit, require_match=True)
+        return candidates
+
+    async def _graph_with(
+        self,
+        source: SourceDefinition,
+        dataset: URIRef,
+        *,
+        title: str,
+        public_http: BoundedHttpClient | None,
+    ) -> Graph:
+        """The catalog document, or the page of it, that describes the dataset."""
+
+        def describes(graph: Graph) -> bool:
+            return (dataset, RDF.type, DCAT.Dataset) in graph
+
+        first = await self._graph(source, public_http=public_http)
+        if describes(first):
+            return first
+        if page_url := next_page(source, first):
+            for query in lookup_queries(str(dataset), title):
+                graph = await self._graph(
+                    source, public_http=public_http, url=query_url(page_url, query)
+                )
+                if describes(graph):
+                    return graph
+                if same_page(source, first, graph):
+                    # The portal cannot be queried.
+                    async for page in self._following_pages(source, first, public_http=public_http):
+                        if describes(page):
+                            return page
+                    break
+        raise SourceProtocolError("The selected DCAT dataset is no longer available")
 
     async def onboarding_document(
         self,
@@ -255,10 +418,8 @@ class DcatProvider(DiscoveryProvider):
     ) -> tuple[DownloadRecord, int | None]:
         if not resource_id:
             raise ValueError("resource_id is required")
-        graph = await self._graph(source, public_http=public_http)
         dataset = URIRef(external_id)
-        if (dataset, RDF.type, DCAT.Dataset) not in graph:
-            raise SourceProtocolError("The selected DCAT dataset is no longer available")
+        graph = await self._graph_with(source, dataset, title=title, public_http=public_http)
         descriptor = next(
             (item for item in graph_resources(graph, dataset) if item["id"] == resource_id),
             None,
