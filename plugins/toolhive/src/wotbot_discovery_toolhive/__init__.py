@@ -22,8 +22,9 @@ meaningful only inside its own container. Endpoint rewriting is therefore
 deliberately narrow: a workload URL is accepted only if its host equals
 ``reported_host``, and only that host is swapped for ``runtime_host``; the port
 and path are preserved and the scheme becomes ``mcp+http(s)``. A workload
-pointing anywhere else is refused rather than rewritten, so a compromised
-registry cannot redirect this deployment at an unrelated address. For a source
+pointing anywhere else is left out rather than rewritten, so a compromised
+registry cannot redirect this deployment at an unrelated address. If that leaves
+none, the search fails, as ``reported_host`` is probably wrong. For a source
 registered as public, ``runtime_host`` must equal the registry's own host,
 which removes the rewrite as a pivot entirely.
 
@@ -35,6 +36,7 @@ authors a document itself, and supports neither acquisition nor refresh.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -57,6 +59,8 @@ from wotbot.discovery.providers.base import (
     text,
 )
 from wotbot.discovery.search import prepare_search_intent, rank_candidates
+
+logger = logging.getLogger(__name__)
 
 
 class ToolHiveProvider(DiscoveryProvider):
@@ -102,12 +106,19 @@ class ToolHiveProvider(DiscoveryProvider):
             public_http=public_http,
         )
         candidates: list[tuple[CandidateDraft, str]] = []
+        refused: SourceProtocolError | None = None
         for workload in items(payload):
             if str(workload.get("status") or "").casefold() != "running":
                 continue
             name = str(workload.get("name") or workload.get("id") or "").strip()
             endpoint = str(workload.get("url") or workload.get("endpoint") or "").strip()
             if not name or not endpoint:
+                continue
+            try:
+                runtime_endpoint = self.runtime_endpoint(source, endpoint)
+            except SourceProtocolError as exc:
+                logger.info("Left out ToolHive workload %s: %s", name, exc)
+                refused = exc
                 continue
             package = text(workload.get("package") or workload.get("image"))
             candidate = CandidateDraft(
@@ -117,9 +128,11 @@ class ToolHiveProvider(DiscoveryProvider):
                 kind="mcp-server",
                 title=name,
                 summary=package or "Running MCP server",
-                payload={"endpoint": self.runtime_endpoint(source, endpoint)},
+                payload={"endpoint": runtime_endpoint},
             )
             candidates.append((candidate, f"{name} {package} {endpoint}"))
+        if refused is not None and not candidates:
+            raise refused
         return rank_candidates(intent, candidates, limit=limit, require_match=True)
 
     @staticmethod

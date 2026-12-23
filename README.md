@@ -84,7 +84,9 @@ subscribers. An OpenAPI source deterministically groups supported operations
 and compiles the selected group into ordinary HTTP-backed TD actions; the raw
 specification never enters model context. Generated OpenAPI Things can be
 regenerated explicitly from their detail page after reviewing a bounded diff.
-Each downloadable dataset distribution becomes a descriptive,
+Searching a DCAT portal that serves its catalog in pages uses the portal's own
+search, as offered by CKAN and uData. If it has none, only the first ten pages
+are searched. Each downloadable dataset distribution becomes a descriptive,
 metadata-rich TD action. EDC assets with valid tx-bootstrap OpenAPI metadata
 instead compile up to 30 supported operations into ordinary WoT actions. The
 raw specification, deployment servers, and security definitions are not copied
